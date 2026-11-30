@@ -115,6 +115,22 @@ and [embedding loader](../app/embeddings.py).
 - Decide how the UI will authenticate without exposing a shared key in JavaScript.
 - Keep unsupported vision functionality clearly unavailable.
 
+**Why test the image?** Passing code tests does not guarantee the Docker image
+contains everything the app needs. Our image was missing the UI files, so the
+server could report healthy without serving the browser page.
+
+To catch this before Azure deployment, [deploy.yml](../.github/workflows/deploy.yml)
+builds the image once, starts it on a GitHub runner, and checks that the health
+endpoint responds and the expected HTML page is served. Only if these checks
+pass does it push that same tested image to GHCR. There is no rebuild.
+The health check retries temporary connection failures, including connection
+resets during startup, for up to 60 attempts. If the app never becomes healthy
+or the HTML check fails, publication stops.
+
+Confirm the publishing workflow passes for the changed commit. These basic
+checks do not test browser interactions, AI responses, or retrieval; Step 6
+tests those in the deployed Azure application.
+
 **Checkpoint:** required fixes, resource needs, and demo limitations are recorded.
 Do not select a memory size solely from an example.
 
@@ -189,20 +205,6 @@ Invoke-RestMethod -Uri "$appUrl/api/health"
 ```
 
 Expect `status: healthy`. This only checks basic responsiveness.
-
-Before Azure deployment, the `build-and-push` job in
-[deploy.yml](../.github/workflows/deploy.yml) builds the candidate image once,
-loads it into Docker on the runner, and starts it by image ID. It checks health,
-the root HTML content type, and the application title before pushing the same
-image under the generated GHCR tags. Failed checks prevent publication; there
-is no second build. Software tests remain in CI.
-Metadata uses the workflow context because exact-commit checkout leaves a
-detached HEAD. The SHA tag and revision label come explicitly from
-`git rev-parse HEAD`, so they identify the checked-out code, not a newer branch tip.
-The smoke check needs no model API keys and does not test JavaScript execution,
-Groq, embeddings, retrieval, or Azure. Actual deployment still needs live checks.
-These changes must be pushed and the publishing workflow executed to verify
-the container; editing the workflow locally does not establish a passing run.
 
 Then verify through the browser and the approved authentication flow:
 

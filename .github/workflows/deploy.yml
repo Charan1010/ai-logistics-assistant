@@ -172,7 +172,7 @@ jobs:
                       assert response.status == 200
                       assert json.load(response).get("status") == "healthy"
                   break
-              except (URLError, TimeoutError) as exc:
+              except (URLError, TimeoutError, ConnectionError) as exc:
                   print(f"Waiting for startup ({attempt + 1}/60): {exc}", flush=True)
                   time.sleep(2)
           else:
