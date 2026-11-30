@@ -195,6 +195,53 @@ jobs:
         if: always() && steps.container.outcome == 'success'
         run: docker rm --force ai-logistics-smoke
 
+      - name: Verify cold embedding model load
+        id: embeddings
+        timeout-minutes: 10
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        run: |
+          set -euo pipefail
+          docker run --rm --interactive --name ai-logistics-embedding-smoke \
+            --no-healthcheck \
+            --env HF_HOME=/tmp/embedding-smoke-cache \
+            --env EMBEDDINGS_OFFLINE_MODE=false \
+            "$IMAGE_ID" python - <<'PY'
+          import json
+          import math
+          import resource
+          import time
+
+          started = time.perf_counter()
+          from app.embeddings import get_embedding_model
+
+          model = get_embedding_model()
+          loaded = time.perf_counter()
+          vector = model.embed_text("Warehouse closes at 6 PM")
+          encoded = time.perf_counter()
+          if len(vector) != 384 or not all(math.isfinite(value) for value in vector):
+              raise ValueError("Expected 384 finite embedding values")
+
+          print(json.dumps({
+              "status": "passed",
+              "dimensions": len(vector),
+              "cold_load_seconds": round(loaded - started, 3),
+              "first_encode_seconds": round(encoded - loaded, 3),
+              # Linux reports peak process RSS in KiB, not total container memory.
+              "peak_process_rss_mib": round(
+                  resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1
+              ),
+          }, indent=2), flush=True)
+          PY
+
+      - name: Remove embedding test container if interrupted
+        if: always() && steps.embeddings.outcome != 'skipped'
+        run: |
+          container_id=$(docker ps --all --quiet --filter 'name=^/ai-logistics-embedding-smoke$')
+          if [ -n "$container_id" ]; then
+            docker rm --force "$container_id"
+          fi
+
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:

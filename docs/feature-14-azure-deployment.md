@@ -127,6 +127,28 @@ The health check retries temporary connection failures, including connection
 resets during startup, for up to 60 attempts. If the app never becomes healthy
 or the HTML check fails, publication stops.
 
+**Check embeddings in the image too.** CI's upload/search tests exercise real
+embeddings in the runner's Python environment. The health/UI check above does
+not load the model, so it cannot prove embeddings work inside Docker.
+
+Before publishing, the `Verify cold embedding model load` step:
+
+1. Starts a separate, fresh container from the same candidate image, as its
+   normal non-root user. No laptop files, API keys, or cache volumes are passed in.
+2. Uses an empty Hugging Face cache and online mode. The app's
+   `get_embedding_model()` helper downloads and loads `all-MiniLM-L6-v2`.
+3. Embeds `Warehouse closes at 6 PM` and requires 384 finite numbers.
+4. Prints `cold_load_seconds` (library import, download, and loading),
+   `first_encode_seconds`, and `peak_process_rss_mib` in the Actions step log.
+
+A download/loading error, invalid vector, or the step's 10-minute timeout blocks
+publication. The test container and its downloaded cache are discarded; this
+does not bake model weights into the published image.
+
+Peak process memory is an initial measurement, not the whole app's memory
+requirement. FastAPI, Chroma, documents, and concurrent requests need additional
+measurement and headroom before choosing an Azure memory limit.
+
 Confirm the publishing workflow passes for the changed commit. These basic
 checks do not test browser interactions, AI responses, or retrieval; Step 6
 tests those in the deployed Azure application.
