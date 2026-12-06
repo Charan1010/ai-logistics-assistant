@@ -9,9 +9,12 @@ Supports two API shapes selected by ``settings.llm_provider``:
 
 The public interface (``chat``, ``chat_with_tools``, ``chat_json`` and the
 ``model`` attribute) is identical across providers so the rest of the app and
-the test suite are provider-agnostic.
+the test suite are provider-agnostic. Tool-call argument dictionaries in message
+history are JSON-encoded for Groq/OpenAI without changing the caller's messages
+or Ollama's payload.
 """
 import asyncio
+from copy import deepcopy
 import json
 import logging
 import httpx
@@ -180,7 +183,14 @@ class LLMClient:
     ) -> LLMResponse:
         """Send chat messages with optional tool schemas; return a structured response."""
         if self._is_openai_compatible:
-            payload: Dict = {"model": self.model, "messages": messages}
+            wire_messages = deepcopy(messages)
+            # OpenAI-compatible APIs require JSON strings in tool-call history.
+            for message in wire_messages:
+                for call in message.get("tool_calls") or []:
+                    function = call.get("function", {})
+                    if isinstance(function.get("arguments"), dict):
+                        function["arguments"] = json.dumps(function["arguments"])
+            payload: Dict = {"model": self.model, "messages": wire_messages}
             if tools:
                 payload["tools"] = tools
             async with httpx.AsyncClient(timeout=120.0) as client:

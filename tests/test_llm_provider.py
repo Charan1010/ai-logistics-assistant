@@ -5,7 +5,13 @@ These are pure unit tests - no network calls. They verify that LLMClient wires
 up the correct base URL / model / auth depending on settings.llm_provider, and
 that tool-call arguments are normalised across provider dialects.
 """
+import asyncio
+from copy import deepcopy
+import json
 from unittest.mock import patch
+
+import httpx
+import pytest
 
 from app.llm_client import LLMClient, _coerce_tool_args
 
@@ -86,3 +92,58 @@ def test_coerce_tool_args_handles_bad_json():
 def test_coerce_tool_args_handles_non_dict_json():
     # A JSON array is valid JSON but not a dict -> normalise to {}.
     assert _coerce_tool_args("[1, 2, 3]") == {}
+
+
+@pytest.mark.parametrize("provider", ["groq", "openai", "ollama"])
+@pytest.mark.parametrize("encoded", [False, True])
+def test_tool_result_followup_uses_provider_argument_format(provider, encoded):
+    arguments = {"tracking_number": "TRK-42"}
+    supplied_arguments = json.dumps(arguments) if encoded else arguments
+    messages = [
+        {"role": "user", "content": "Check TRK-42"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_42",
+                "type": "function",
+                "function": {
+                    "name": "check_shipment_status",
+                    "arguments": supplied_arguments,
+                },
+            }],
+        },
+        {
+            "role": "tool",
+            "name": "check_shipment_status",
+            "tool_call_id": "call_42",
+            "content": '{"status": "in_transit"}',
+        },
+    ]
+    original = deepcopy(messages)
+    client = _make_client(llm_provider=provider)
+
+    def handle(request):
+        payload = json.loads(request.content)
+        sent = payload["messages"][1]["tool_calls"][0]["function"]["arguments"]
+        if provider in ("groq", "openai"):
+            assert isinstance(sent, str)
+            assert json.loads(sent) == arguments
+        else:
+            assert sent == supplied_arguments
+        assert payload["messages"][2] == original[2]
+        assert payload["messages"][1]["tool_calls"][0]["id"] == "call_42"
+        return httpx.Response(200, json=(
+            {"message": {"content": "Shipment in transit"}}
+            if provider == "ollama"
+            else {"choices": [{"message": {"content": "Shipment in transit"}}]}
+        ))
+
+    async def exercise():
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        with patch("app.llm_client.httpx.AsyncClient", return_value=http):
+            result = await client.chat_with_tools(messages)
+        assert result.content == "Shipment in transit"
+
+    asyncio.run(exercise())
+    assert messages == original
