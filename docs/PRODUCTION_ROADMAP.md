@@ -1,13 +1,30 @@
 # Production Roadmap - AI Logistics Assistant
 
-**Goal:** run the chatbot on Azure, automate updates, then improve reliability
-and support more users.
+**Goal:** run the protected chatbot on Azure, preserve its data across restarts,
+then improve release automation, reliability, and support for more users.
 
-**Next step:** sign in to Azure and confirm the subscription we are authorized
-to use. No Azure app has been deployed yet.
+**Next step:** close out the Feature 14 deployment review, then implement
+**Feature 16: Durable Storage** for conversations, documents, and vectors.
+Real RAG evaluation (Feature 15) and automated Azure deployment are deferred,
+not cancelled. Feature numbers remain stable; implementation order is below.
 
 **Step-by-step guide:** [Feature 14: First Azure Deployment](feature-14-azure-deployment.md).
-Feature 13 covered GHCR publishing; Feature 15 will cover real RAG evaluations.
+Feature 13 covered GHCR publishing.
+
+## Agreed delivery order (updated 2026-12-06)
+
+| Order | Milestone | Status |
+|---|---|---|
+| 1 | Feature 14: First Azure Deployment | Protected app deployed; acceptance and infrastructure PR closeout pending |
+| 2 | Feature 16: Durable Storage | Next implementation: conversations, original documents, chunks/vectors, and retrieval feedback |
+| Later | Feature 15: Real RAG Evaluation in CI | Deferred; retain the retrieval-evaluation plan in Section 4 |
+| After Feature 15 | Automated Azure deployment | Deferred; retain the gated-release plan in Section 5 |
+| Later | Durable jobs, concurrency, and multi-replica scaling | Follow storage and measured requirements |
+
+Deferring Feature 15 does not remove focused tests or live retrieval checks from
+storage work. Keep the existing CI and GHCR publication checks; Azure releases
+remain manual. Do not enable automatic Azure releases before real retrieval
+quality gates are fixed.
 
 ## 1. Current state
 
@@ -17,16 +34,26 @@ Feature 13 covered GHCR publishing; Feature 15 will cover real RAG evaluations.
 - [eval.yml](../.github/workflows/eval.yml) tests AI answers against ten example
   questions. The real-model step runs only when the Groq secret is present.
 - [deploy.yml](../.github/workflows/deploy.yml) builds and publishes the Docker
-  image to GitHub Container Registry (GHCR). It does not yet run it in Azure.
+  image to GitHub Container Registry (GHCR). It does not automatically deploy
+  that image to Azure.
 - Published image: `ghcr.io/charan1010/ai-logistics-assistant`.
+- The protected demo is deployed on Azure Container Apps in Central India,
+  with owner-only Microsoft sign-in, 1 vCPU / 2 GiB, scale 0-1, and a
+  7200-second idle cooldown.
+- Conversations and retrieval feedback remain in RAM. Uploaded originals and
+  Chroma data are in the container filesystem; there are no durable volumes.
+- Feature 14's infrastructure/docs closeout is being prepared on
+  `feature/azure-container-apps`, separately from the merged planner fix.
+  Its remaining acceptance checks and review status are listed in the
+  [deployment guide](feature-14-azure-deployment.md#completion-status-2026-12-06).
 
 A **Docker image** packages the application and its dependencies. A **container**
-is a running instance of that image. GHCR stores the image; Azure will run it
-and provide a website address.
+is a running instance of that image. GHCR stores the image; Azure runs the
+selected image and provides a website address.
 
 ## 2. Deployment choice
 
-We will use **Azure Container Apps**, a managed service that runs containers
+We use **Azure Container Apps**, a managed service that runs containers
 without requiring us to maintain the underlying servers. It fits our existing
 Docker image and avoids the additional complexity of Kubernetes.
 
@@ -159,11 +186,13 @@ Keeping one replica running does not prevent restart-related data loss. A
 network file share is not automatically safe for SQLite-backed Chroma; storage
 compatibility must be checked.
 
-## 4. Next after deployment: make CI test real retrieval
+## 4. Deferred - Feature 15: make CI test real retrieval
 
-After the first protected deployment, fix the evaluation pipeline before using
-it to approve automatic releases. The live retrieval check in Step 6 is still
-required for the first deployment.
+Deferred until after the durable-storage milestone. Fix the evaluation pipeline
+before using it to approve automatic Azure releases. The live retrieval check
+in Step 6 is still required for the first deployment. Adapt the isolated test
+store below to the storage backend selected in Feature 16 rather than assuming
+production will still use Chroma.
 
 ### Give CI its own test data and embedding model
 
@@ -214,9 +243,10 @@ answers from it; broken retrieval, missing required context, and wrong facts
 fail their cases. Required retrieval checks must block releases independently
 of the overall score, so general-question passes cannot hide broken RAG.
 
-## 5. Automate deployment from GitHub
+## 5. Deferred - automate Azure deployment from GitHub
 
-After the first deployment and retrieval-evaluation fixes, extend the workflow:
+Deferred until after durable storage and Feature 15's retrieval-evaluation
+fixes. Existing automated GHCR publishing stays enabled. Later, extend the workflow:
 
 ```text
 Merge -> Software tests + AI evaluations -> Build candidate once
@@ -251,25 +281,76 @@ These follow the protected demo; they are not all prerequisites for the first
 deployment. Production readiness means meeting explicit reliability, security,
 capacity, and recovery requirements, not simply adding more services.
 
-### A. Put each kind of data in appropriate storage
+### A. Next - Feature 16: Durable Storage
 
 **Durable** means data survives app replacement. **Shared** means multiple app
 copies can access it. Our in-memory dictionaries provide neither.
+
+**Proposed first slice:** Azure Blob Storage for original documents, and
+PostgreSQL with pgvector for conversations, document metadata, chunks/vectors,
+and retrieval history/feedback. This is a design proposal, not authorization
+to create resources. Confirm service compatibility, region, cost, access, and
+backup requirements before implementation and provisioning.
+
+```text
+Container App
+  +-> PostgreSQL: sessions, messages, document metadata, retrieval feedback
+  |     +-> pgvector: chunk text, embeddings, source IDs, model version
+  +-> Blob Storage: original PDF/document files
+```
+
+Keep the current 0-1 replica limit and two-hour cooldown. Storage should survive
+scale-to-zero; it does not make cold startup faster or eliminate storage charges.
+Do not add Redis, a job queue, or extra app replicas just to persist this data.
 
 | Data | Current storage | Production direction | Verification |
 |---|---|---|---|
 | Conversations and messages | Python session dictionary | PostgreSQL with user/session ownership, transactions, and stable message ordering | History survives restart and concurrent messages are not lost |
 | Agent tasks and progress | Python task dictionary | Durable task records in PostgreSQL plus a reliable job queue | Another worker can recover interrupted work without duplicating completed actions |
 | Retrieval history and feedback | Python retrieval-memory list | Shared database records with retention rules; derive digests from those records | History is available across replicas and deletions follow retention policy |
-| Original uploaded files | No durable raw-file archive in this plan yet | Object storage, such as Azure Blob Storage, with document IDs recorded in the database | Original files can be recovered and reprocessed |
+| Original uploaded files | Temporary files under `/app/data/uploads` | Object storage, such as Azure Blob Storage, with document IDs recorded in the database | Original files can be recovered and reprocessed |
 | Chunks and vectors | Local Chroma files | Evaluate PostgreSQL with pgvector or a supported networked vector service; store model/index version and access metadata | Retrieval survives app replacement and enforces user access filters |
 | Cache and shared rate limits | Process-local state | Redis where needed, with expiration and atomic rate-limit updates | Requests across replicas obey the same limits; cache loss does not lose conversations |
-| Metrics and operational logs | Local logs and process counters | Central monitoring service with retention and sensitive-data filtering | Failures remain diagnosable after a container is replaced |
+| Metrics and operational logs | Process-local counters; Azure console/system logs already in Log Analytics | Retain central logs and add durable metrics where needed, with sensitive-data filtering | Failures remain diagnosable after a container is replaced |
 
 Chunk text may stay with vectors or in PostgreSQL; splitting them is not
 mandatory. Keep document IDs consistent across stores and make deletion remove
 the file, chunks, vectors, and affected cache entries. Add backups and test a
 restore; persistence alone is not a backup.
+
+#### Feature 16 implementation and acceptance
+
+1. Review costs and access design for Blob Storage and PostgreSQL/pgvector.
+   Keep owner-only sign-in; derive record ownership from verified identity,
+   not a caller-supplied user or tenant ID.
+2. Add schema migrations and durable session/message storage while preserving
+   existing chat endpoints and UI behavior.
+3. Store originals in Blob Storage and document metadata in PostgreSQL; replace
+   local Chroma retrieval with the approved vector backend. Keep the same
+   embedding model initially and record its version and dimensions.
+4. Persist retrieval events and feedback; generate the digest from those records.
+   This does not change when retrieval memory is triggered or turn feedback
+   into a new reranking feature.
+5. Use disposable synthetic documents for initial cutover and re-ingest them.
+   Do not promise recovery of data already lost from an old replica. Confirm a
+   separate migration/export plan before discarding any data that must be kept.
+6. Verify a conversation, original file, retrieved source, and feedback survive
+   a controlled restart, revision replacement, and a scale-to-zero/wake cycle.
+   Test ownership checks, stable message ordering, and retry-safe ingestion.
+7. Verify document deletion removes the original and searchable chunks/vectors,
+   and applies the defined retention policy to related retrieval records.
+   Test backup/restore and make storage failures visible rather than silently
+   reverting to in-memory storage.
+
+**Complete when:** those persistence and access checks pass in the deployed app,
+grounded retrieval still works, and migrations, retention, recovery, and costs
+are documented. Focused automated tests remain required even while Feature 15
+is deferred.
+
+**Not in this first slice:** durable agent-job execution/recovery, queues, Redis,
+multi-replica operation, or automatic Azure releases. Agent task progress remains
+ephemeral until the separate jobs milestone; disclose that limitation in the UI
+and operation notes when implementing storage.
 
 ### B. Handle concurrent requests safely
 
@@ -365,12 +446,13 @@ failures, and a restore/recovery exercise meets the agreed targets.
 
 ### Implementation order
 
-1. Protected deployment and live verification.
-2. Real retrieval evaluations, then gated automatic deployment.
-3. Durable storage and user-level access controls.
-4. Reliable jobs and concurrency controls.
-5. Load-tested replicas and caching where measurements justify them.
-6. Ongoing quality, monitoring, and recovery improvements.
+1. Close Feature 14 acceptance gaps and merge its reviewed infrastructure/docs.
+2. Feature 16: durable conversations, documents, vectors, and retrieval feedback.
+3. Later, Feature 15: real retrieval evaluations.
+4. After Feature 15, gated automatic Azure deployment.
+5. Reliable jobs and concurrency controls.
+6. Load-tested replicas and caching where measurements justify them.
+7. Ongoing quality, monitoring, and recovery improvements.
 
 Basic access protection and logs start with the first deployment; the later
 steps deepen them. No production customer-data claim until durability, access,
@@ -382,4 +464,6 @@ For each step: explain the relevant concepts, make a focused change, verify
 the result, then review it. Commit, push, and resource creation require the
 appropriate approval.
 
-**Immediate next action: Azure sign-in and subscription confirmation.**
+**Immediate next action:** close out Feature 14's evidence and infrastructure PR,
+then review the storage design and cost for Feature 16. This roadmap update does
+not authorize new Azure resources.

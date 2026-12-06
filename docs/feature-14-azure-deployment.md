@@ -6,8 +6,49 @@ Run the AI Logistics Assistant on Azure Container Apps and verify it through
 an HTTPS website address. This is a protected learning demo, not yet a
 multi-user production service.
 
-**Status:** planned. This guide does not mean resources have been created.
-Follow the steps in order; do not run resource-creation commands before approval.
+**Status:** protected demo deployed; final acceptance and infrastructure PR
+closeout pending. The steps below remain the repeatable deployment lesson,
+not instructions to create a second environment.
+
+## Completion Status (2026-12-06)
+
+- Public HTTPS access with owner-only Microsoft sign-in is deployed in Central
+  India. Scale remains 0-1 with a 7200-second cooldown and 1 vCPU / 2 GiB.
+- Anonymous UI/API rejection and the Microsoft login redirect were verified.
+  The user reported successful document upload, three Smart Chat questions,
+  and retrieval-memory inspection; successful request logs corroborated the
+  activity, not independent review of answer grounding.
+- The latest read-only Azure check reports revision `0000005` Healthy, with
+  one replica and 100% traffic. However, its configured image still reads
+  `ghcr.io/ghcr.io/charan1010/ai-logistics-assistant:sha-2b4a3ee`.
+  Reconcile that duplicated registry prefix and verify the running release
+  against the intended published digest before final sign-off. Health alone
+  does not establish image identity or Planner correctness.
+- Bicep now defaults to the tested planner-fix image digest
+  `sha256:b121999202659a1c025b193027a6b5207cfb41a14f6e7e692d04f9a8b3035361`.
+  GHCR anonymous manifest access and the manifest hash were verified. The
+  earlier `7a4214...` release remains explicitly allowed for rollback.
+- Bicep compilation and the public-preserving deployment preview passed.
+  The preview changes the image and shows provider defaults/array ordering;
+  it creates no new resources. Applying it still requires deployment approval.
+- The infrastructure and documentation are being prepared on
+  `feature/azure-container-apps`; PR creation/merge is still pending. The merged planner fix
+  [PR #18](https://github.com/Charan1010/ai-logistics-assistant/pull/18) contains
+  the client fix and tests, not the Azure infrastructure.
+
+**Closeout before marking the whole feature complete:**
+
+1. Reconcile live image configuration with the intended tested release and IaC;
+   verify Planner after the release and record the exact deployed image.
+2. Complete controlled non-owner access denial and restart/data-loss checks,
+   and test the documented recovery procedure using disposable data.
+3. Review a separate Feature 14 infrastructure/docs PR: include `infra/`, related
+   ignore rules, and these deployment notes. Keep credentials and private
+   deployment/session files out of Git; exclude unrelated workflow edits.
+4. Validate Bicep and the PR's scoped changes, then obtain review and merge.
+
+Storage design can proceed while closing these items, but do not label Feature
+14 fully complete or mix storage implementation into its closeout PR.
 
 ## What You'll Build
 
@@ -226,7 +267,9 @@ $appUrl = "https://<deployed-app-hostname>"
 Invoke-RestMethod -Uri "$appUrl/api/health"
 ```
 
-Expect `status: healthy`. This only checks basic responsiveness.
+On this protected deployment an anonymous request returns 401; do not add an
+authentication exclusion just to run this command. Through an approved
+authenticated request, expect `status: healthy`. This only checks basic responsiveness.
 
 Then verify through the browser and the approved authentication flow:
 
@@ -244,20 +287,24 @@ Then verify through the browser and the approved authentication flow:
 
 The existing CI evaluation has a broken retrieval adapter and does not load
 test documents. A green evaluation is not a substitute for these live checks.
-Repairing that evaluation is the next follow-up, before automatic Azure releases.
+Repairing that evaluation remains Feature 15, now deferred until after durable
+storage and still required before automatic Azure releases.
 
 ## Storage and Memory in This Feature
 
 | Data | First-demo behavior |
 |---|---|
 | Conversations and task state | In RAM; lost on process restart |
-| Chroma chunks and vectors | Local container storage unless the approved plan adds suitable persistence |
+| Original uploaded documents | Temporary files under `/app/data/uploads`; no Blob Storage archive |
+| Chroma chunks and vectors | Local files under `/app/data/chroma`; no durable volume mounted |
+| Retrieval history and feedback | In RAM; digest derived on demand, not a separate durable store |
 | Local Docker volume | Stays on the local Docker host; not copied to Azure |
 | Embedding model files | A fresh container may need a download if no cache is available |
 
 Use disposable demo documents and expect to re-upload after replacement if
 storage is ephemeral. A network file share is not automatically safe for
-SQLite-backed Chroma. Durable production storage is a later design step.
+SQLite-backed Chroma. Durable storage is the next implementation milestone,
+Feature 16, after this deployment's closeout.
 
 ## Operation and Cleanup
 
@@ -275,23 +322,31 @@ database changes. Do not claim rollback works until the procedure is tested.
 
 ## Definition of Done
 
-- [ ] Subscription, region, design, and cost were reviewed.
-- [ ] Infrastructure files were approved before generation.
-- [ ] Resource creation received separate approval.
-- [ ] An identified image digest runs at the HTTPS address.
-- [ ] Unauthorized access to protected features is rejected.
-- [ ] Browser, real chat, ingestion, search, and document-answer checks pass.
+- [x] Subscription, region, design, and cost were reviewed.
+- [x] Infrastructure files were approved before generation.
+- [x] Resource creation received separate approval.
+- [ ] An identified image digest runs at the HTTPS address (initial deployment verified; latest release reconciliation pending).
+- [x] Anonymous access to tested protected UI/API routes is rejected.
+- [ ] Controlled non-owner sign-in is denied.
+- [ ] Browser, real chat, ingestion, search, and document-answer checks pass (user-reported success and request logs; independent grounding review pending).
 - [ ] Restart-related data limitations are demonstrated and documented.
-- [ ] Logs, recovery procedure, and cleanup instructions are available.
+- [x] Logs, recovery cautions, and cleanup instructions are available in the [infrastructure walkthrough](../infra/README.md).
+- [ ] Recovery from an unsuccessful release is demonstrated and documented.
 - [ ] Changes are ready for review; nothing is committed or pushed without approval.
+- [ ] Feature 14 infrastructure/docs PR is reviewed and merged.
 
 ## Next Feature
 
-**Feature 15: Real RAG Evaluation in CI**
+**Next implementation: Feature 16 - Durable Storage**
 
-Build a temporary Chroma database from synthetic documents, download/cache a
-pinned embedding model, fix the search adapter, and assert retrieval sources
-and answer facts. After that, automate Azure releases with enforced quality gates.
+Persist conversations, original uploaded documents, chunks/vectors, and
+retrieval history/feedback outside the app container. The proposed design is
+Blob Storage plus PostgreSQL/pgvector, subject to cost and access review and
+separate provisioning approval. Verify persistence across restart, replacement,
+and scale-to-zero while preserving existing chat and retrieval behavior.
 
-Durable storage, background jobs, safe concurrency, and multi-replica scaling
-follow in the [production roadmap](PRODUCTION_ROADMAP.md).
+**Deferred, not cancelled:** Feature 15 (real RAG evaluations) and automated
+Azure deployment. Keep their existing plans; implement retrieval quality gates
+before enabling automatic Azure releases. Background jobs, safe concurrency,
+and multi-replica scaling remain separate later milestones in the
+[production roadmap](PRODUCTION_ROADMAP.md).
