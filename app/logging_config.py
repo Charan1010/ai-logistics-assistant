@@ -8,7 +8,31 @@ structlog.processors.JSONRenderer / python-json-logger.
 import json
 import logging
 import sys
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from typing import Iterator
+
+
+@contextmanager
+def log_ingestion_timing(stage: str, context: dict[str, object]) -> Iterator[None]:
+    """Measure a stage without swallowing errors or recording document contents."""
+    started = time.perf_counter()
+    outcome = "error"
+    try:
+        yield
+        outcome = "success"
+    finally:
+        logging.getLogger(__name__).log(
+            logging.INFO if outcome == "success" else logging.WARNING,
+            "ingestion_total" if stage == "total" else "ingestion_stage",
+            extra={
+                **context,
+                "stage": stage,
+                "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+                "outcome": outcome,
+            },
+        )
 
 
 class JSONFormatter(logging.Formatter):
@@ -22,7 +46,10 @@ class JSONFormatter(logging.Formatter):
             "message": record.getMessage(),
         }
         # Extras injected via LogRecord by middleware / endpoint handlers.
-        for key in ("request_id", "path", "method", "duration_ms", "status_code", "tenant_id"):
+        for key in (
+            "request_id", "path", "method", "duration_ms", "status_code", "tenant_id",
+            "document_id", "stage", "outcome", "file_type", "file_size_bytes", "chunk_count",
+        ):
             if hasattr(record, key):
                 payload[key] = getattr(record, key)
 

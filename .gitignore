@@ -42,3 +42,6 @@ dist/
 
 # Data & Vector Store
 data/
+
+# Azure AppOnboard session artifacts (may contain deploy secrets)
+.copilot-azure/

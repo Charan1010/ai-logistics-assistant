@@ -2,6 +2,7 @@
 AI Logistics Assistant - Feature 1: Basic Chat
 A stateless AI chatbot with logistics domain expertise.
 """
+import asyncio
 import httpx
 import json
 import uuid
@@ -81,8 +82,8 @@ from app.multimodal import (
     transcribe_audio,
 )
 from app import metrics as app_metrics
-from app.logging_config import setup_logging
-from app.middleware import RequestIDMiddleware, TimingMiddleware
+from app.logging_config import log_ingestion_timing, setup_logging
+from app.middleware import RequestIDMiddleware, TimingMiddleware, get_request_id
 from app.eval_harness import load_default_cases, run_eval
 
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -609,73 +610,86 @@ async def upload_document(file: UploadFile = File(...), x_tenant_id: str | None 
 
     Supported formats: PDF, TXT, DOCX
     """
+    document_id = str(uuid.uuid4())
+    timing_context: dict[str, object] = {
+        "request_id": get_request_id(),
+        "document_id": document_id,
+        "path": "/api/documents/upload",
+        "method": "POST",
+    }
     try:
-        tenant_id = _tenant_from_header(x_tenant_id)
+        with log_ingestion_timing("total", timing_context):
+            tenant_id = _tenant_from_header(x_tenant_id)
 
-        # Validate file type
-        if file.content_type not in SUPPORTED_FILE_TYPES:
-            raise HTTPException(
-                status_code=400,
-                detail="Unsupported file type. Supported: PDF, TXT, DOCX"
+            if file.content_type not in SUPPORTED_FILE_TYPES:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Unsupported file type. Supported: PDF, TXT, DOCX"
+                )
+
+            file_type = SUPPORTED_FILE_TYPES[file.content_type]
+            timing_context["file_type"] = file_type
+            file_path = UPLOAD_DIR / f"{document_id}_{file.filename}"
+
+            with log_ingestion_timing("read_upload", timing_context):
+                content = await file.read()
+                file_size = len(content)
+                timing_context["file_size_bytes"] = file_size
+
+            # Parse, chunk, embed and index are slow, blocking calls; running them in a worker
+            # thread keeps the event loop free to serve other requests (Failure Ledger F-002).
+            with log_ingestion_timing("save_file", timing_context):
+                await asyncio.to_thread(file_path.write_bytes, content)
+
+            with log_ingestion_timing("parse", timing_context):
+                doc_processor = get_document_processor()
+                text = await asyncio.to_thread(doc_processor.parse_file, file_path, file_type)
+                if not text or len(text.strip()) == 0:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Document is empty or could not be parsed"
+                    )
+
+            metadata = {
+                "filename": file.filename,
+                "file_type": file_type,
+                "file_size": file_size,
+            }
+            if tenant_id:
+                metadata["tenant_id"] = tenant_id
+            with log_ingestion_timing("chunk", timing_context):
+                chunks = await asyncio.to_thread(doc_processor.chunk_text, text, metadata=metadata)
+                chunk_texts = [chunk.text for chunk in chunks]
+                timing_context["chunk_count"] = len(chunk_texts)
+
+            with log_ingestion_timing("model_acquire", timing_context):
+                embedding_model = await asyncio.to_thread(get_embedding_model)
+
+            with log_ingestion_timing("embed", timing_context):
+                embeddings = await asyncio.to_thread(embedding_model.embed_batch, chunk_texts)
+
+            with log_ingestion_timing("vector_store_acquire", timing_context):
+                vector_store = await asyncio.to_thread(get_vector_store)
+
+            with log_ingestion_timing("index", timing_context):
+                chunks_added = await asyncio.to_thread(
+                    vector_store.add_document,
+                    document_id=document_id,
+                    filename=file.filename,
+                    chunks=chunk_texts,
+                    embeddings=embeddings,
+                    metadata=metadata
+                )
+
+            return DocumentUploadResponse(
+                document_id=document_id,
+                filename=file.filename,
+                file_type=file_type,
+                file_size=file_size,
+                chunks_created=chunks_added,
+                upload_date=datetime.now(),
+                tenant_id=tenant_id,
             )
-
-        file_type = SUPPORTED_FILE_TYPES[file.content_type]
-
-        # Generate unique document ID
-        document_id = str(uuid.uuid4())
-
-        # Save uploaded file temporarily
-        file_path = UPLOAD_DIR / f"{document_id}_{file.filename}"
-        content = await file.read()
-        file_size = len(content)
-
-        with open(file_path, "wb") as f:
-            f.write(content)
-
-        # Parse document
-        doc_processor = get_document_processor()
-        text = doc_processor.parse_file(file_path, file_type)
-
-        if not text or len(text.strip()) == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Document is empty or could not be parsed"
-            )
-
-        # Chunk document
-        metadata = {
-            "filename": file.filename,
-            "file_type": file_type,
-            "file_size": file_size,
-        }
-        if tenant_id:
-            metadata["tenant_id"] = tenant_id
-        chunks = doc_processor.chunk_text(text, metadata=metadata)
-
-        # Generate embeddings
-        embedding_model = get_embedding_model()
-        chunk_texts = [chunk.text for chunk in chunks]
-        embeddings = embedding_model.embed_batch(chunk_texts)
-
-        # Store in vector database
-        vector_store = get_vector_store()
-        chunks_added = vector_store.add_document(
-            document_id=document_id,
-            filename=file.filename,
-            chunks=chunk_texts,
-            embeddings=embeddings,
-            metadata=metadata
-        )
-
-        return DocumentUploadResponse(
-            document_id=document_id,
-            filename=file.filename,
-            file_type=file_type,
-            file_size=file_size,
-            chunks_created=chunks_added,
-            upload_date=datetime.now(),
-            tenant_id=tenant_id,
-        )
 
     except HTTPException:
         raise

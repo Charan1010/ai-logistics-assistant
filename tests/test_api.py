@@ -2,7 +2,10 @@
 Tests for Feature 1: Basic Chat endpoint.
 """
 import pytest
-from unittest.mock import patch, AsyncMock
+import json
+import logging
+from types import SimpleNamespace
+from unittest.mock import patch, AsyncMock, Mock
 from fastapi.testclient import TestClient
 from app.main import app
 from app.config import settings
@@ -360,6 +363,166 @@ def test_delete_nonexistent_session():
 
 
 # Feature 4: Document Ingestion Tests
+
+@pytest.fixture
+def timed_ingestion(monkeypatch, tmp_path):
+    """Exercise the real upload route without touching local documents or models."""
+    from app import main
+
+    processor = Mock()
+    processor.parse_file.return_value = "PRIVATE_DOCUMENT_TEXT"
+    processor.chunk_text.return_value = [SimpleNamespace(text="PRIVATE_DOCUMENT_TEXT")]
+    model = Mock()
+    model.embed_batch.return_value = [[0.1, 0.2]]
+    store = Mock()
+    store.add_document.return_value = 1
+    monkeypatch.setattr(main, "UPLOAD_DIR", tmp_path)
+    monkeypatch.setattr(main, "get_document_processor", lambda: processor)
+    monkeypatch.setattr(main, "get_embedding_model", lambda: model)
+    monkeypatch.setattr(main, "get_vector_store", lambda: store)
+    return processor, model, store
+
+
+def _ingestion_logs(caplog):
+    from app.logging_config import JSONFormatter
+
+    formatter = JSONFormatter()
+    return [
+        json.loads(formatter.format(record))
+        for record in caplog.records
+        if record.getMessage() in ("ingestion_stage", "ingestion_total")
+    ]
+
+
+def test_ingestion_timing_success(timed_ingestion, caplog, tmp_path):
+    caplog.set_level(logging.INFO)
+    response = client.post(
+        "/api/documents/upload",
+        headers={"X-Request-ID": "ingestion-test"},
+        files={"file": ("PRIVATE_FILENAME.txt", b"PRIVATE_DOCUMENT_TEXT", "text/plain")},
+    )
+    assert response.status_code == 201
+    data = response.json()
+    assert data["chunks_created"] == 1
+    assert (tmp_path / f'{data["document_id"]}_PRIVATE_FILENAME.txt').read_bytes() == b"PRIVATE_DOCUMENT_TEXT"
+    records = _ingestion_logs(caplog)
+    assert [r["stage"] for r in records] == [
+        "read_upload", "save_file", "parse", "chunk", "model_acquire",
+        "embed", "vector_store_acquire", "index", "total",
+    ]
+    for record in records:
+        assert record["outcome"] == "success"
+        assert record["duration_ms"] >= 0
+        assert record["request_id"] == response.headers["X-Request-ID"] == "ingestion-test"
+        assert record["document_id"] == data["document_id"]
+        assert record["path"] == "/api/documents/upload"
+        assert record["method"] == "POST"
+        assert record["file_type"] == "txt"
+        assert record["file_size_bytes"] == len(b"PRIVATE_DOCUMENT_TEXT")
+    assert records[-1]["chunk_count"] == 1
+    assert records[-1]["duration_ms"] >= max(r["duration_ms"] for r in records[:-1])
+    assert "PRIVATE_" not in json.dumps(records)
+    timed_ingestion[1].embed_batch.assert_called_once_with(["PRIVATE_DOCUMENT_TEXT"])
+    assert timed_ingestion[2].add_document.call_args.kwargs["embeddings"] == [[0.1, 0.2]]
+    request_log = next(r for r in caplog.records if r.getMessage() == "request handled")
+    assert request_log.request_id == records[-1]["request_id"]
+    assert request_log.status_code == 201
+
+
+def test_upload_does_not_block_other_requests(timed_ingestion):
+    """A slow embedding step must not freeze the event loop (Failure Ledger F-002)."""
+    import asyncio
+    import time
+
+    import httpx
+
+    def slow_embed(texts):
+        time.sleep(0.5)
+        return [[0.1, 0.2]]
+
+    timed_ingestion[1].embed_batch.side_effect = slow_embed
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            upload = asyncio.create_task(ac.post(
+                "/api/documents/upload",
+                files={"file": ("doc.txt", b"text", "text/plain")},
+            ))
+            await asyncio.sleep(0.1)
+            started = time.perf_counter()
+            health = await ac.get("/api/health")
+            health_seconds = time.perf_counter() - started
+            upload_still_running = not upload.done()
+            return health, health_seconds, upload_still_running, await upload
+
+    health, health_seconds, upload_still_running, upload_response = asyncio.run(scenario())
+
+    assert upload_still_running
+    assert health.status_code == 200
+    assert health_seconds < 0.25
+    assert upload_response.status_code == 201
+
+
+@pytest.mark.parametrize("failure_stage", ["parse", "embed", "index"])
+def test_ingestion_timing_failure(timed_ingestion, caplog, failure_stage):
+    caplog.set_level(logging.INFO)
+    processor, model, store = timed_ingestion
+    operation = {
+        "parse": processor.parse_file,
+        "embed": model.embed_batch,
+        "index": store.add_document,
+    }[failure_stage]
+    operation.side_effect = RuntimeError("PRIVATE_ERROR_DETAILS")
+    response = client.post(
+        "/api/documents/upload",
+        files={"file": ("PRIVATE_FILENAME.txt", b"PRIVATE_DOCUMENT_TEXT", "text/plain")},
+    )
+    assert response.status_code == 500
+    assert "PRIVATE_ERROR_DETAILS" in response.json()["detail"]
+    records = _ingestion_logs(caplog)
+    assert [r["stage"] for r in records[-2:]] == [failure_stage, "total"]
+    assert all(r["outcome"] == "error" for r in records[-2:])
+    assert all(r["outcome"] == "success" for r in records[:-2])
+    assert all(r["request_id"] == response.headers["X-Request-ID"] for r in records)
+    assert "PRIVATE_" not in json.dumps(records)
+    if failure_stage == "parse":
+        model.embed_batch.assert_not_called()
+    if failure_stage != "index":
+        store.add_document.assert_not_called()
+
+
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_ingestion_timing_rejected_document(timed_ingestion, caplog, unsupported):
+    caplog.set_level(logging.INFO)
+    timed_ingestion[0].parse_file.return_value = " "
+    response = client.post(
+        "/api/documents/upload",
+        files={"file": ("empty.txt", b"", "image/jpeg" if unsupported else "text/plain")},
+    )
+    assert response.status_code == 400
+    records = _ingestion_logs(caplog)
+    assert records[-1]["stage"] == "total"
+    assert records[-1]["outcome"] == "error"
+    if unsupported:
+        assert len(records) == 1
+        timed_ingestion[0].parse_file.assert_not_called()
+    else:
+        assert records[-2]["stage"] == "parse"
+        assert records[-2]["outcome"] == "error"
+    timed_ingestion[1].embed_batch.assert_not_called()
+    timed_ingestion[2].add_document.assert_not_called()
+
+
+def test_ingestion_timer_records_elapsed_milliseconds(caplog):
+    from app.logging_config import log_ingestion_timing
+
+    caplog.set_level(logging.INFO)
+    with patch("app.logging_config.time.perf_counter", side_effect=[10.0, 10.125]):
+        with log_ingestion_timing("embed", {"request_id": "timer-test"}):
+            pass
+    assert _ingestion_logs(caplog)[0]["duration_ms"] == 125.0
+
 
 @pytest.fixture
 def cleanup_documents():

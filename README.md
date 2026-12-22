@@ -36,6 +36,7 @@ Executive-level AI assistant that understands logistics operations, provides rea
 ### Phase 5: Production (Planned)
 - [x] **Feature 11: Production Design** - Structured logging, request tracing, metrics, rate limiting, eval harness
 - [ ] **Feature 12: Containerization** - Docker deployment ready
+- [x] **Feature 17: Ingestion Timing Logs** - Per-stage upload timings, request correlation, and failure outcomes through existing JSON logging. [Guide and Azure queries](docs/feature-17-ingestion-timing.md). Code implementation; Azure verification follows deployment.
 
 ## 🏗️ Architecture
 
