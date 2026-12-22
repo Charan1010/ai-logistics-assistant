@@ -3,18 +3,21 @@
 **Goal:** run the protected chatbot on Azure, preserve its data across restarts,
 then improve release automation, reliability, and support for more users.
 
-**Next step:** close out the Feature 14 deployment review, then implement
-**Feature 16: Durable Storage** for conversations, documents, and vectors.
+**Current feature:** [Feature 17: Ingestion Timing Logs](feature-17-ingestion-timing.md),
+to measure the existing pipeline before optimizing it. Implement and verify the
+code locally, then review/release and confirm the stage logs in Azure.
+Feature 14 closeout and **Feature 16: Durable Storage** remain planned.
 Real RAG evaluation (Feature 15) and automated Azure deployment are deferred,
 not cancelled. Feature numbers remain stable; implementation order is below.
 
 **Step-by-step guide:** [Feature 14: First Azure Deployment](feature-14-azure-deployment.md).
 Feature 13 covered GHCR publishing.
 
-## Agreed delivery order (updated 2026-12-06)
+## Agreed delivery order (updated 2026-12-11)
 
 | Order | Milestone | Status |
 |---|---|---|
+| Current | Feature 17: Ingestion Timing Logs | Measure stages with existing logging; no infrastructure or concurrency changes |
 | 1 | Feature 14: First Azure Deployment | Protected app deployed; acceptance and infrastructure PR closeout pending |
 | 2 | Feature 16: Durable Storage | Next implementation: conversations, original documents, chunks/vectors, and retrieval feedback |
 | Later | Feature 15: Real RAG Evaluation in CI | Deferred; retain the retrieval-evaluation plan in Section 4 |
@@ -464,6 +467,7 @@ For each step: explain the relevant concepts, make a focused change, verify
 the result, then review it. Commit, push, and resource creation require the
 appropriate approval.
 
-**Immediate next action:** close out Feature 14's evidence and infrastructure PR,
-then review the storage design and cost for Feature 16. This roadmap update does
-not authorize new Azure resources.
+**Immediate next action:** validate Feature 17, then review/release it and measure
+synthetic uploads using its Azure queries. Keep Feature 14's remaining closeout
+checks visible, then review the storage design and cost for Feature 16. This
+roadmap does not authorize new Azure resources.
